@@ -33,15 +33,27 @@ Item {
     id: dialogItem
     property string servicePath
     property NetworkService modelData: NetworkService {path: dialogItem.servicePath}
+    property bool showFailure: false
+    property bool inputPending: false
     UserAgent {
         id: userAgent
         onUserInputRequested: (requestServicePath, fields) => {
+            if (!modelData || modelData.path !== requestServicePath) {
+                userAgent.sendUserReply({})
+                return
+            }
+            showFailure = false
+            inputPending = true
             dialogItem.servicePath = requestServicePath
             dialogItem.sourceFields = fields
         }
-        onErrorReported: {
-            console.log("Got error from model: " + error)
-        }
+        onUserInputCanceled: clearInput()
+    }
+
+    function clearInput() {
+        inputPending = false
+        sourceFields = {}
+        Qt.inputMethod.hide()
     }
     property var sourceFields: ({})
     property var loginFields: ({})
@@ -81,18 +93,24 @@ Item {
     Connections {
         target: modelData
         function onConnectRequestFailed(error) {
-            console.log(error)
-            layerStack.push(errorPopup, {networkService: modelData, text: qsTrId("id-wifi-connectionError")})
+            // ConnMan can report InProgress for an existing connection.
+            if (!modelData || !modelData.lastConnectError || modelData.connected)
+                return
+            clearInput()
+            showFailure = true
+            form.contentY = form.originY
         }
 
         function onConnectedChanged(connected) {
-            if(connected) {
-                sourceFields = {}
+            if (modelData && modelData.connected) {
+                showFailure = false
+                clearInput()
             }
         }
     }
 
     Flickable {
+        id: form
         anchors.fill: parent
         contentHeight: contentColumn.implicitHeight
         Column {
@@ -111,6 +129,30 @@ Item {
                 height: Dims.l(8)
             }
 
+            Column {
+                width: parent.width
+                visible: showFailure
+                Label {
+                    width: parent.width
+                    text: qsTrId("id-wifi-connectionError")
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    font.pixelSize: Dims.l(5)
+                }
+                LabeledActionButton {
+                    width: parent.width
+                    height: dialogItem.rowHeight
+                    text: qsTr("Try again")
+                    icon: "ios-refresh"
+                    enabled: modelData && modelData.valid && !modelData.connecting && !modelData.connected
+                    onClicked: {
+                        if (!showFailure || !enabled)
+                            return
+                        showFailure = false
+                        modelData.requestConnect()
+                    }
+                }
+            }
             Column {
                 id: loginFieldsColumn
                 anchors {
@@ -169,22 +211,29 @@ Item {
             }
 
             IconButton {
-                visible: loginFieldsColumn.children.length // easiest way to check if we've got some active agent fields
+                visible: inputPending && loginFieldsColumn.children.length > 0
                 iconName: "ios-checkmark-circle-outline"
                 height: width
                 width: Dims.w(20)
                 anchors.horizontalCenter: parent.horizontalCenter
                 onClicked: () => {
-                    if(!modelData.connected) {
+                    if (inputPending && modelData && !modelData.connected) {
+                        Qt.inputMethod.commit()
                         var reply = {}
                         for (const [field, args] of Object.entries(sourceFields)) {
                             if(loginFields[field].text != "" && args["Requirement"] != "informational")
                                 reply[field] = loginFields[field].text
                         }
+                        if (Object.keys(reply).length === 0)
+                            return
+                        inputPending = false
                         userAgent.sendUserReply(reply)
+                        Qt.inputMethod.hide()
                     }
                 }
             }
+            // Allow the last control to scroll away from the round bottom edge.
+            Item { width: parent.width; height: Dims.h(15) }
         }
     }
     Component {
@@ -196,7 +245,10 @@ Item {
             property var fieldArgs
             property alias text: fieldInput.text
             visible: fieldArgs["Requirement"] != "informational"
-            Component.onCompleted: if(fieldArgs["Requirement"] == "mandatory" && sourceFields["PreviousPassphrase"]) fieldInput.text = sourceFields["PreviousPassphrase"]["Value"]
+            Component.onCompleted: {
+                if (fieldName === "Passphrase" && sourceFields["PreviousPassphrase"])
+                    fieldInput.text = sourceFields["PreviousPassphrase"]["Value"] || ""
+            }
             Label {
                 id: fieldLabel
                 text: switch (fieldName) {
@@ -212,24 +264,16 @@ Item {
                     case "Username": qsTrId("id-wifi-username"); break;
                     //% "Password:"
                     case "Password": qsTrId("id-wifi-password"); break;
+                    default: ""; break;
                 }
                 font.pixelSize: Dims.l(6)
             }
             TextField {
                 id: fieldInput
-                text: modelData
+                echoMode: fieldName === "Passphrase" || fieldName === "Password"
+                          ? TextInput.Password : TextInput.Normal
                 width: parent.width
             }
-        }
-    }
-
-    Component {
-        id: errorPopup
-        StatusPage {
-            icon: "ios-remove-circle"
-            anchors.fill: undefined
-            property NetworkService networkService
-            Component.onDestruction: networkService.requestConnect()
         }
     }
 }
